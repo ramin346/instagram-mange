@@ -1,0 +1,349 @@
+import calendar
+import getpass
+import json
+import logging
+import os
+import secrets
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+from instagrapi import Client
+from instagrapi.exceptions import DirectThreadNotFound, TwoFactorRequired
+
+
+PERIODS = {6: "۶ ماه", 12: "۱ سال", 24: "۲ سال", 36: "۳ سال", 48: "۴ سال", 60: "۵ سال"}
+PAGE_SIZE = 8
+UPDATE_EXIT = 75
+
+
+def cutoff_date(now, months):
+    year, month = divmod(now.year * 12 + now.month - 1 - months, 12)
+    return now.replace(year=year, month=month + 1,
+                       day=min(now.day, calendar.monthrange(year, month + 1)[1]))
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    thread_id: str
+    title: str
+    message_id: str
+    timestamp: datetime
+
+
+def inspect_thread(thread, cutoff):
+    if not str(thread.id).isdigit() or not thread.messages or thread.pending or thread.shh_mode_enabled:
+        return None
+    if not thread.last_activity_at or thread.last_activity_at.astimezone(timezone.utc) > cutoff:
+        return None
+    if any(not m.timestamp or not m.id for m in thread.messages):
+        return None
+    latest = max(thread.messages, key=lambda message: message.timestamp)
+    timestamp = latest.timestamp.astimezone(timezone.utc)
+    if timestamp > cutoff:
+        return None
+    title = thread.thread_title or ", ".join(user.username for user in thread.users)
+    title = " ".join(title.split())[:85] or "گفتگو"
+    return Candidate(str(thread.id), title, str(latest.id), timestamp)
+
+
+def scan(client, cutoff, professional):
+    candidates = {}
+    boxes = ("primary", "general") if professional else (None,)
+    for box in boxes:
+        cursor = None
+        seen_cursors = set()
+        while True:
+            threads, cursor = client.direct_threads_chunk(box=box, thread_message_limit=10, cursor=cursor)
+            for thread in threads:
+                candidate = inspect_thread(thread, cutoff)
+                if candidate:
+                    candidates[candidate.thread_id] = candidate
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                raise RuntimeError("Repeated inbox cursor")
+            seen_cursors.add(cursor)
+            time.sleep(1)
+    return sorted(candidates.values(), key=lambda item: (item.timestamp, item.thread_id))
+
+
+def delete_selected(client, selected, cutoff):
+    deleted = skipped = 0
+    uncertain = False
+    for candidate in selected:
+        try:
+            live = inspect_thread(client.direct_thread(int(candidate.thread_id), amount=10), cutoff)
+        except DirectThreadNotFound:
+            skipped += 1
+            continue
+        except Exception as error:
+            logging.warning("Recheck stopped (%s)", type(error).__name__)
+            break
+        if not live or (live.thread_id, live.message_id, live.timestamp) != (
+            candidate.thread_id, candidate.message_id, candidate.timestamp
+        ):
+            skipped += 1
+            continue
+        try:
+            if not client.direct_thread_hide(int(candidate.thread_id)):
+                uncertain = True
+                break
+        except Exception as error:
+            logging.warning("Deletion stopped (%s)", type(error).__name__)
+            uncertain = True
+            break
+        deleted += 1
+        time.sleep(1)
+    return deleted, skipped, len(selected) - deleted - skipped, uncertain
+
+
+def login(path):
+    if not sys.stdin.isatty():
+        raise SystemExit("Run login in an interactive SSH terminal.")
+    client = Client()
+    if path.exists():
+        client.load_settings(path)
+    client.challenge_code_handler = lambda _username, choice: getpass.getpass(
+        f"Instagram verification code ({choice.name}): "
+    ).strip()
+    username = input("Instagram username: ").strip()
+    try:
+        if "--session" in sys.argv:
+            success = client.login_by_sessionid(getpass.getpass("Instagram sessionid: ").strip())
+        else:
+            password = getpass.getpass("Instagram password: ")
+            try:
+                success = client.login(username, password, relogin=path.exists())
+            except TwoFactorRequired:
+                code = getpass.getpass("Instagram two-factor or backup code: ").strip()
+                success = bool(code) and client.login(username, password, verification_code=code)
+        if not success or client.account_info().username.casefold() != username.casefold():
+            raise ValueError("Account mismatch or login failed")
+    except Exception as error:
+        raise SystemExit(f"Login failed ({type(error).__name__}). Check approval in the Instagram app.") from None
+    temporary = path.with_suffix(".tmp")
+    client.dump_settings(temporary)
+    temporary.replace(path)
+    print(f"Session saved for @{username}.")
+
+
+class Telegram:
+    def __init__(self, token, owner):
+        self.url = f"https://api.telegram.org/bot{token}/"
+        self.owner = owner
+
+    def call(self, method, **data):
+        request = Request(self.url + method, json.dumps(data).encode(), {"Content-Type": "application/json"})
+        with urlopen(request, timeout=40) as response:
+            result = json.load(response)
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram {method} failed")
+        return result["result"]
+
+    def send(self, body, buttons=None):
+        data = {"chat_id": self.owner, "text": body}
+        if buttons:
+            data["reply_markup"] = {"inline_keyboard": buttons}
+        return self.call("sendMessage", **data)
+
+
+def button(text, data):
+    return {"text": text, "callback_data": data}
+
+
+class Bot:
+    def __init__(self, telegram, session):
+        self.telegram = telegram
+        self.session = session
+        self.nonce = ""
+        self.items = []
+        self.selected = set()
+        self.page = 0
+        self.message_id = None
+        self.confirming = False
+
+    def menu(self):
+        self.nonce = ""
+        keys = [button(label, f"age:{months}") for months, label in PERIODS.items()]
+        self.telegram.send("حداقل سن آخرین پیام رو انتخاب کن.", [keys[:3], keys[3:]])
+
+    def instagram(self):
+        client = Client()
+        client.load_settings(self.session)
+        if not client.user_id:
+            raise RuntimeError("Instagram login required")
+        return client
+
+    def preview(self):
+        start = self.page * PAGE_SIZE
+        rows = []
+        for index, item in enumerate(self.items[start:start + PAGE_SIZE], start):
+            marker = "✅" if index in self.selected else "⬜"
+            date = item.timestamp.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            rows.append([button(f"{marker} {date}  {item.title}", f"{self.nonce}:toggle:{index}")])
+        pages = (len(self.items) + PAGE_SIZE - 1) // PAGE_SIZE
+        navigation = []
+        if self.page:
+            navigation.append(button("صفحه قبل", f"{self.nonce}:prev"))
+        if self.page + 1 < pages:
+            navigation.append(button("صفحه بعد", f"{self.nonce}:next"))
+        if navigation:
+            rows.append(navigation)
+        rows.append([button("مرور حذف", f"{self.nonce}:review"),
+                     button("لغو", f"{self.nonce}:cancel")])
+        self.render(
+            f"{len(self.selected)} از {len(self.items)} گفتگو برای حذف انتخاب شده. "
+            f"صفحه {self.page + 1} از {pages}.\n"
+            f"آخرین پیام تا {self.cutoff:%Y-%m-%d %H:%M} UTC. برای تغییر انتخاب روی گفتگو بزن.",
+            rows,
+        )
+
+    def render(self, body, rows):
+        if self.message_id is None:
+            self.message_id = self.telegram.send(body, rows)["message_id"]
+            return
+        self.telegram.call("editMessageText", chat_id=self.telegram.owner, message_id=self.message_id,
+                           text=body, reply_markup={"inline_keyboard": rows})
+
+    def callback(self, query):
+        message = query.get("message", {})
+        chat = message.get("chat", {})
+        if query["from"]["id"] != self.telegram.owner or chat.get("type") != "private":
+            return
+        self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
+        parts = query.get("data", "").split(":")
+        if len(parts) == 2 and parts[0] == "age" and parts[1] in map(str, PERIODS):
+            self.nonce = ""
+            self.telegram.send("دارم صندوق دایرکت رو بررسی می‌کنم…")
+            client = self.instagram()
+            account = client.account_info()
+            self.account_id = str(client.user_id)
+            self.cutoff = cutoff_date(now_utc(), int(parts[1]))
+            profile = client.last_json.get("user", {})
+            professional = account.is_business or profile.get("account_type") in (2, 3, "2", "3")
+            self.items = scan(client, self.cutoff, professional)
+            if not self.items:
+                self.telegram.send("گفتگوی قابل حذف در این بازه پیدا نشد.")
+                return
+            self.nonce = secrets.token_hex(8)
+            self.selected = set(range(len(self.items)))
+            self.page = 0
+            self.message_id = None
+            self.confirming = False
+            self.preview()
+            return
+        if not self.nonce or parts[0] != self.nonce or len(parts) < 2:
+            return
+        if message.get("message_id") != self.message_id:
+            return
+        action = parts[1]
+        if action == "cancel":
+            self.nonce = ""
+            self.render("لغو شد.", [])
+        elif self.confirming:
+            if action == "back":
+                self.confirming = False
+                self.nonce = secrets.token_hex(8)
+                self.preview()
+            elif action == "delete":
+                self.nonce = ""
+                selected = [self.items[index] for index in sorted(self.selected)]
+                self.render("در حال بررسی دوباره و حذف گفتگوهای تأییدشده…", [])
+                client = self.instagram()
+                if str(client.user_id) != self.account_id:
+                    raise RuntimeError("Instagram account changed")
+                deleted, skipped, remaining, uncertain = delete_selected(client, selected, self.cutoff)
+                status = f"حذف‌شده: {deleted} | ردشده: {skipped} | باقی‌مانده: {remaining}"
+                if uncertain:
+                    status += "\nنتیجهٔ آخرین درخواست مشخص نیست. قبل از تلاش دوباره صندوق رو بررسی کن."
+                self.telegram.send(status)
+        elif action == "toggle" and len(parts) == 3 and parts[2].isdigit():
+            index = int(parts[2])
+            start = self.page * PAGE_SIZE
+            if start <= index < min(start + PAGE_SIZE, len(self.items)):
+                self.selected.symmetric_difference_update({index})
+                self.preview()
+        elif action == "prev" and self.page:
+            self.page -= 1
+            self.preview()
+        elif action == "next" and (self.page + 1) * PAGE_SIZE < len(self.items):
+            self.page += 1
+            self.preview()
+        elif action == "review" and self.selected:
+            self.confirming = True
+            self.nonce = secrets.token_hex(8)
+            self.render(f"کل {len(self.selected)} گفتگوی انتخاب‌شده از صندوق خودت حذف بشه؟", [
+                [button("تأیید نهایی حذف", f"{self.nonce}:delete")],
+                [button("برگشت", f"{self.nonce}:back"), button("لغو", f"{self.nonce}:cancel")],
+            ])
+
+    def handle(self, update):
+        if "callback_query" in update:
+            self.callback(update["callback_query"])
+            return False
+        message = update.get("message", {})
+        if message.get("from", {}).get("id") != self.telegram.owner or message["chat"]["type"] != "private":
+            return False
+        command = message.get("text", "").split("@", 1)[0].strip()
+        if command in ("/start", "/scan"):
+            self.menu()
+        elif command == "/update":
+            self.telegram.send("دارم نسخهٔ شاخهٔ تنظیم‌شده در گیت‌هاب رو بررسی می‌کنم…")
+            return True
+        return False
+
+    def run(self, ready, previous_offset):
+        offset = previous_offset
+        while True:
+            try:
+                updates = self.telegram.call("getUpdates", offset=offset, timeout=20,
+                                             allowed_updates=["message", "callback_query"])
+            except Exception as error:
+                logging.warning("Telegram polling failed (%s)", type(error).__name__)
+                time.sleep(5)
+                continue
+            if not ready.exists():
+                ready.touch()
+            for update in updates:
+                offset = update["update_id"] + 1
+                try:
+                    if self.handle(update):
+                        # Acknowledge the update before the new process starts polling.
+                        self.telegram.call("getUpdates", offset=offset, timeout=0, limit=1)
+                        Path(os.environ["IG_OFFSET"]).write_text(str(offset), encoding="ascii")
+                        return UPDATE_EXIT
+                except Exception as error:
+                    logging.warning("Request failed (%s)", type(error).__name__)
+                    try:
+                        self.telegram.send("درخواست کامل نشد. وضعیت نشست اینستاگرام و گزارش سرویس رو بررسی کن.")
+                    except Exception:
+                        logging.warning("Could not send request error")
+
+
+def main():
+    os.umask(0o077)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    state = Path(os.environ["IG_STATE"])
+    session = state / "instagram.json"
+    if sys.argv[1:2] == ["login"]:
+        login(session)
+        return 0
+    telegram = Telegram(os.environ["TELEGRAM_BOT_TOKEN"], int(os.environ["TELEGRAM_OWNER_ID"]))
+    if sys.argv[1:2] == ["notice"]:
+        telegram.send(sys.argv[2])
+        return 0
+    offset_path = Path(os.environ["IG_OFFSET"])
+    offset = int(offset_path.read_text(encoding="ascii")) if offset_path.exists() else None
+    return Bot(telegram, session).run(Path(os.environ["IG_READY"]), offset)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
