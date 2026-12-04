@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from instagrapi import Client
@@ -56,8 +57,9 @@ def inspect_thread(thread, cutoff):
     return Candidate(str(thread.id), title, str(latest.id), timestamp)
 
 
-def scan(client, cutoff, professional):
+def scan(client, cutoff, professional, progress=None):
     candidates = {}
+    examined = 0
     boxes = ("primary", "general") if professional else (None,)
     for box in boxes:
         cursor = None
@@ -68,6 +70,9 @@ def scan(client, cutoff, professional):
                 candidate = inspect_thread(thread, cutoff)
                 if candidate:
                     candidates[candidate.thread_id] = candidate
+            examined += len(threads)
+            if progress:
+                progress(examined, len(candidates))
             if not cursor:
                 break
             if cursor in seen_cursors:
@@ -77,10 +82,12 @@ def scan(client, cutoff, professional):
     return sorted(candidates.values(), key=lambda item: (item.timestamp, item.thread_id))
 
 
-def delete_selected(client, selected, cutoff):
+def delete_selected(client, selected, cutoff, progress=None):
     deleted = skipped = 0
     uncertain = False
-    for candidate in selected:
+    for index, candidate in enumerate(selected, start=1):
+        if progress:
+            progress(index, len(selected), candidate, deleted, skipped)
         try:
             live = inspect_thread(client.direct_thread(int(candidate.thread_id), amount=10), cutoff)
         except DirectThreadNotFound:
@@ -173,11 +180,61 @@ def button(text, data):
     return {"text": text, "callback_data": data}
 
 
+class ProgressMessage:
+    def __init__(self, telegram):
+        self.telegram = telegram
+        self.message_id = telegram.send("دارم صندوق دایرکت رو می‌خونم…")["message_id"]
+        self.last_text = ""
+        self.last_edit = None
+
+    def show(self, text, *, minimum_interval, wait):
+        if text == self.last_text:
+            return True
+        if self.last_edit is not None:
+            delay = minimum_interval - (time.monotonic() - self.last_edit)
+            if delay > 0:
+                if not wait:
+                    return
+                time.sleep(delay)
+        for attempt in range(2):
+            try:
+                self.telegram.call("editMessageText", chat_id=self.telegram.owner,
+                                   message_id=self.message_id, text=text)
+                self.last_text = text
+                break
+            except HTTPError as error:
+                if error.code == 429 and attempt == 0:
+                    try:
+                        delay = json.load(error).get("parameters", {}).get("retry_after", 1)
+                        time.sleep(max(1, int(delay)))
+                        continue
+                    except (ValueError, TypeError):
+                        pass
+                logging.warning("Progress edit failed (HTTP %s)", error.code)
+                break
+            except Exception as error:
+                logging.warning("Progress edit failed (%s)", type(error).__name__)
+                break
+        self.last_edit = time.monotonic()
+        return self.last_text == text
+
+    def scan(self, examined, matches):
+        self.show(f"در حال خواندن صندوق…\nبررسی‌شده: {examined} | واجد شرایط: {matches}",
+                  minimum_interval=5, wait=False)
+
+    def deletion(self, index, total, candidate, deleted, skipped):
+        date = candidate.timestamp.strftime("%Y-%m-%d")
+        self.show(f"در حال بررسی گفتگوی {index} از {total}\n{candidate.title}  ·  {date}\n"
+                  f"حذف‌شده: {deleted} | ردشده: {skipped}",
+                  minimum_interval=1, wait=True)
+
+
 class Bot:
     def __init__(self, telegram, session):
         self.telegram = telegram
         self.session = session
         self.nonce = ""
+        self.menu_nonce = ""
         self.items = []
         self.selected = set()
         self.page = 0
@@ -264,11 +321,70 @@ class Bot:
 
     def menu(self):
         self.nonce = ""
+        self.menu_nonce = ""
         if not self.session.is_file():
             self.telegram.send("برای ورود به اینستاگرام /login رو بفرست.")
             return
-        keys = [button(label, f"age:{months}") for months, label in PERIODS.items()]
-        self.telegram.send("حداقل سن آخرین پیام رو انتخاب کن.", [keys[:3], keys[3:]])
+        self.menu_nonce = secrets.token_hex(8)
+        self.telegram.send("روش بررسی صندوق دایرکت رو انتخاب کن.", [
+            [button("بررسی", f"mode:{self.menu_nonce}:review")],
+            [button("بررسی و حذف درجا", f"mode:{self.menu_nonce}:instant")],
+        ])
+
+    def show_periods(self, mode):
+        self.menu_nonce = secrets.token_hex(8)
+        if mode == "instant":
+            body = (
+                "بررسی و حذف درجا\n"
+                "با انتخاب بازه، گفتگوهای واجد شرایط بدون تأیید جداگانه از صندوقت حذف می‌شن."
+            )
+        else:
+            body = "برای دیدن پیش‌نمایش، حداقل سن آخرین پیام رو انتخاب کن."
+        keys = [button(label, f"age:{self.menu_nonce}:{mode}:{months}")
+                for months, label in PERIODS.items()]
+        self.telegram.send(body, [keys[:3], keys[3:],
+                                  [button("برگشت", f"mode:{self.menu_nonce}:back")]])
+
+    def finish_deletion(self, result, progress=None):
+        deleted, skipped, remaining, uncertain = result
+        status = f"حذف‌شده: {deleted} | ردشده: {skipped} | باقی‌مانده: {remaining}"
+        if uncertain:
+            status += "\nنتیجهٔ آخرین درخواست مشخص نیست. قبل از تلاش دوباره صندوق رو بررسی کن."
+        elif remaining:
+            status += "\nبررسی کامل نشد. برای ادامه دوباره صندوق رو بررسی کن."
+        if not progress or not progress.show(status, minimum_interval=1, wait=True):
+            self.telegram.send(status)
+
+    def run_scan(self, mode, months):
+        self.nonce = ""
+        self.menu_nonce = ""
+        if self.login_prompt_id or not self.session.is_file():
+            self.telegram.send("اول ورود اینستاگرام رو کامل کن یا /cancel رو بفرست.")
+            return
+        progress = ProgressMessage(self.telegram)
+        client = self.instagram()
+        account = client.account_info()
+        self.account_id = str(client.user_id)
+        self.cutoff = cutoff_date(now_utc(), months)
+        profile = client.last_json.get("user", {})
+        professional = account.is_business or profile.get("account_type") in (2, 3, "2", "3")
+        self.items = scan(client, self.cutoff, professional, progress.scan)
+        if not self.items:
+            status = "گفتگوی قابل حذف در این بازه پیدا نشد."
+            if not progress.show(status, minimum_interval=1, wait=True):
+                self.telegram.send(status)
+            return
+        if mode == "instant":
+            result = delete_selected(client, self.items, self.cutoff, progress.deletion)
+            self.finish_deletion(result, progress)
+            return
+        progress.show("خواندن صندوق کامل شد.", minimum_interval=1, wait=True)
+        self.nonce = secrets.token_hex(8)
+        self.selected = set(range(len(self.items)))
+        self.page = 0
+        self.message_id = None
+        self.confirming = False
+        self.preview()
 
     def instagram(self):
         client = Client()
@@ -315,28 +431,15 @@ class Bot:
             return
         self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
         parts = query.get("data", "").split(":")
-        if len(parts) == 2 and parts[0] == "age" and parts[1] in map(str, PERIODS):
-            self.nonce = ""
-            if self.login_prompt_id or not self.session.is_file():
-                self.telegram.send("اول ورود اینستاگرام رو کامل کن یا /cancel رو بفرست.")
-                return
-            self.telegram.send("دارم صندوق دایرکت رو بررسی می‌کنم…")
-            client = self.instagram()
-            account = client.account_info()
-            self.account_id = str(client.user_id)
-            self.cutoff = cutoff_date(now_utc(), int(parts[1]))
-            profile = client.last_json.get("user", {})
-            professional = account.is_business or profile.get("account_type") in (2, 3, "2", "3")
-            self.items = scan(client, self.cutoff, professional)
-            if not self.items:
-                self.telegram.send("گفتگوی قابل حذف در این بازه پیدا نشد.")
-                return
-            self.nonce = secrets.token_hex(8)
-            self.selected = set(range(len(self.items)))
-            self.page = 0
-            self.message_id = None
-            self.confirming = False
-            self.preview()
+        if len(parts) >= 3 and self.menu_nonce and parts[1] == self.menu_nonce:
+            if len(parts) == 3 and parts[0] == "mode":
+                if parts[2] == "back":
+                    self.menu()
+                elif parts[2] in ("review", "instant"):
+                    self.show_periods(parts[2])
+            elif (len(parts) == 4 and parts[0] == "age" and parts[2] in ("review", "instant")
+                  and parts[3] in map(str, PERIODS)):
+                self.run_scan(parts[2], int(parts[3]))
             return
         if not self.nonce or parts[0] != self.nonce or len(parts) < 2:
             return
@@ -358,11 +461,7 @@ class Bot:
                 client = self.instagram()
                 if str(client.user_id) != self.account_id:
                     raise RuntimeError("Instagram account changed")
-                deleted, skipped, remaining, uncertain = delete_selected(client, selected, self.cutoff)
-                status = f"حذف‌شده: {deleted} | ردشده: {skipped} | باقی‌مانده: {remaining}"
-                if uncertain:
-                    status += "\nنتیجهٔ آخرین درخواست مشخص نیست. قبل از تلاش دوباره صندوق رو بررسی کن."
-                self.telegram.send(status)
+                self.finish_deletion(delete_selected(client, selected, self.cutoff))
         elif action == "toggle" and len(parts) == 3 and parts[2].isdigit():
             index = int(parts[2])
             start = self.page * PAGE_SIZE
@@ -400,6 +499,7 @@ class Bot:
         elif command == "/login":
             self.reset_login()
             self.nonce = ""
+            self.menu_nonce = ""
             self.prompt_login(
                 "در پاسخ به همین پیام، نام کاربری اینستاگرام رو بفرست. "
                 "چت ربات رمزگذاری سرتاسری نداره. برای ورود در ترمینال به‌جای ربات، /cancel رو بفرست."
@@ -407,6 +507,7 @@ class Bot:
         elif command == "/cancel":
             self.reset_login()
             self.nonce = ""
+            self.menu_nonce = ""
             self.telegram.send("لغو شد.")
         elif command in ("/start", "/scan"):
             self.menu()
