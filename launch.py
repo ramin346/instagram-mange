@@ -163,14 +163,21 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Stop the running service before starting a second instance or re-logging in.")
-        sha = ACTIVE.read_text(encoding="ascii").strip() if ACTIVE.exists() else git("rev-parse", "HEAD")
+        head = git("rev-parse", "HEAD")
+        active = ACTIVE.read_text(encoding="ascii").strip() if ACTIVE.exists() else None
+        sha = active or head
+        if active and active != head and not (STATE / "instagram.json").is_file():
+            try:
+                git("merge-base", "--is-ancestor", active, head)
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                sha = head
         release = prepare(sha)
-        if not ACTIVE.exists():
+        if sha != active:
             save_active(sha)
         if sys.argv[1:2] == ["login"]:
             return subprocess.call(command(release, *sys.argv[1:]), cwd=release)
-        if not (STATE / "instagram.json").is_file():
-            raise SystemExit("Run python3 launch.py login first.")
         if not os.environ.get("TELEGRAM_BOT_TOKEN") or not os.environ.get("TELEGRAM_OWNER_ID", "").isdigit():
             raise SystemExit("Set TELEGRAM_BOT_TOKEN and the numeric TELEGRAM_OWNER_ID.")
         return supervise(sha, release)

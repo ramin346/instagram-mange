@@ -3,6 +3,7 @@ import getpass
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -18,6 +19,7 @@ from instagrapi.exceptions import DirectThreadNotFound, TwoFactorRequired
 PERIODS = {6: "۶ ماه", 12: "۱ سال", 24: "۲ سال", 36: "۳ سال", 48: "۴ سال", 60: "۵ سال"}
 PAGE_SIZE = 8
 UPDATE_EXIT = 75
+LOGIN_TIMEOUT = 300
 
 
 def cutoff_date(now, months):
@@ -105,6 +107,15 @@ def delete_selected(client, selected, cutoff):
     return deleted, skipped, len(selected) - deleted - skipped, uncertain
 
 
+def save_session(client, path, username):
+    account = client.account_info()
+    if account.username.casefold() != username.casefold():
+        raise ValueError("Instagram account mismatch")
+    temporary = path.with_suffix(".tmp")
+    client.dump_settings(temporary)
+    temporary.replace(path)
+
+
 def login(path):
     if not sys.stdin.isatty():
         raise SystemExit("Run login in an interactive SSH terminal.")
@@ -125,13 +136,11 @@ def login(path):
             except TwoFactorRequired:
                 code = getpass.getpass("Instagram two-factor or backup code: ").strip()
                 success = bool(code) and client.login(username, password, verification_code=code)
-        if not success or client.account_info().username.casefold() != username.casefold():
-            raise ValueError("Account mismatch or login failed")
+        if not success:
+            raise ValueError("Login failed")
+        save_session(client, path, username)
     except Exception as error:
         raise SystemExit(f"Login failed ({type(error).__name__}). Check approval in the Instagram app.") from None
-    temporary = path.with_suffix(".tmp")
-    client.dump_settings(temporary)
-    temporary.replace(path)
     print(f"Session saved for @{username}.")
 
 
@@ -169,9 +178,81 @@ class Bot:
         self.page = 0
         self.message_id = None
         self.confirming = False
+        self.login_prompt_id = None
+        self.login_deadline = 0
+        self.login_username = None
+        self.login_attempt = None
+
+    def reset_login(self):
+        self.login_prompt_id = None
+        self.login_deadline = 0
+        self.login_username = None
+        self.login_attempt = None
+
+    def prompt_login(self, text):
+        prompt = self.telegram.call(
+            "sendMessage", chat_id=self.telegram.owner, text=text,
+            reply_markup={"force_reply": True},
+        )
+        self.login_prompt_id = prompt["message_id"]
+        self.login_deadline = time.monotonic() + LOGIN_TIMEOUT
+
+    def receive_login(self, message):
+        value = message.get("text", "")
+        if self.login_username is None:
+            username = value.strip().removeprefix("@")
+            if not re.fullmatch(r"[a-zA-Z0-9._]{1,30}", username):
+                self.prompt_login("در پاسخ به همین پیام، نام کاربری معتبر اینستاگرام رو بفرست.")
+                return
+            self.login_username = username
+            self.prompt_login("در پاسخ به همین پیام، رمز اینستاگرام رو بفرست. پیام پس از دریافت حذف می‌شه.")
+            return
+
+        username = self.login_username
+        attempt = self.login_attempt
+        self.reset_login()
+        try:
+            self.telegram.call("deleteMessage", chat_id=self.telegram.owner, message_id=message["message_id"])
+        except Exception as error:
+            logging.warning("Could not remove login message (%s)", type(error).__name__)
+            self.telegram.send("پیام ورود خودکار حذف نشد. خودت پیام رو پاک کن و با /login دوباره شروع کن.")
+            return
+        try:
+            if attempt is None:
+                client = Client()
+                logged_in = client.login(username, value)
+            else:
+                client, password = attempt
+                if not re.fullmatch(r"[0-9 -]{6,12}", value.strip()):
+                    self.telegram.send("قالب کد معتبر نیست. با /login دوباره شروع کن.")
+                    return
+                logged_in = client.login(username, password, verification_code=value.strip())
+            if not logged_in:
+                raise ValueError("Login did not return a session")
+            save_session(client, self.session, username)
+        except TwoFactorRequired:
+            if attempt is None:
+                self.prompt_login("در پاسخ به همین پیام، کد تأیید اینستاگرام رو بفرست.")
+                self.login_username = username
+                self.login_attempt = (client, value)
+            else:
+                self.telegram.send("اینستاگرام کد رو نپذیرفت. با /login دوباره شروع کن.")
+            return
+        except Exception as error:
+            logging.warning("Instagram login failed (%s)", type(error).__name__)
+            self.telegram.send(
+                f"ورود اینستاگرام کامل نشد ({type(error).__name__}). "
+                "اگر روی گوشی تأیید ورود اومده، در اپ اینستاگرام تأیید کن و دوباره /login بزن."
+            )
+            return
+        self.telegram.send(f"نشست @{username} ذخیره شد.")
+        self.menu()
 
     def menu(self):
         self.nonce = ""
+        if not self.session.is_file():
+            self.telegram.send("برای ورود به اینستاگرام /login رو بفرست.")
+            return
         keys = [button(label, f"age:{months}") for months, label in PERIODS.items()]
         self.telegram.send("حداقل سن آخرین پیام رو انتخاب کن.", [keys[:3], keys[3:]])
 
@@ -222,6 +303,9 @@ class Bot:
         parts = query.get("data", "").split(":")
         if len(parts) == 2 and parts[0] == "age" and parts[1] in map(str, PERIODS):
             self.nonce = ""
+            if self.login_prompt_id or not self.session.is_file():
+                self.telegram.send("اول ورود اینستاگرام رو کامل کن یا /cancel رو بفرست.")
+                return
             self.telegram.send("دارم صندوق دایرکت رو بررسی می‌کنم…")
             client = self.instagram()
             account = client.account_info()
@@ -292,10 +376,28 @@ class Bot:
         message = update.get("message", {})
         if message.get("from", {}).get("id") != self.telegram.owner or message["chat"]["type"] != "private":
             return False
+        if self.login_prompt_id and time.monotonic() >= self.login_deadline:
+            self.reset_login()
+
         command = message.get("text", "").split("@", 1)[0].strip()
-        if command in ("/start", "/scan"):
+        reply_id = message.get("reply_to_message", {}).get("message_id")
+        if self.login_prompt_id and reply_id == self.login_prompt_id and command != "/cancel":
+            self.receive_login(message)
+        elif command == "/login":
+            self.reset_login()
+            self.nonce = ""
+            self.prompt_login(
+                "در پاسخ به همین پیام، نام کاربری اینستاگرام رو بفرست. "
+                "چت ربات رمزگذاری سرتاسری نداره. برای ورود در ترمینال به‌جای ربات، /cancel رو بفرست."
+            )
+        elif command == "/cancel":
+            self.reset_login()
+            self.nonce = ""
+            self.telegram.send("لغو شد.")
+        elif command in ("/start", "/scan"):
             self.menu()
         elif command == "/update":
+            self.reset_login()
             self.telegram.send("دارم نسخهٔ شاخهٔ تنظیم‌شده در گیت‌هاب رو بررسی می‌کنم…")
             return True
         return False
@@ -303,6 +405,8 @@ class Bot:
     def run(self, ready, previous_offset):
         offset = previous_offset
         while True:
+            if self.login_prompt_id and time.monotonic() >= self.login_deadline:
+                self.reset_login()
             try:
                 updates = self.telegram.call("getUpdates", offset=offset, timeout=20,
                                              allowed_updates=["message", "callback_query"])
