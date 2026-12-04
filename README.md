@@ -6,15 +6,24 @@
 
 Python 3.12 یا بالاتر به همراه ماژول `venv`، گیت و دسترسی اینترنت به Instagram، Telegram، GitHub و PyPI لازم است. برنامه را با یک کاربر معمولی لینوکس اجرا کن.
 
+اگر Python پیش‌فرض سرور 3.10 است، نسخهٔ 3.12 را جداگانه نصب کن. اگر مخزن لینوکس بسته‌های `python3.12` و `python3.12-venv` را دارد، می‌توانی از مدیر بستهٔ همان توزیع استفاده کنی. با `uv` هم می‌توانی Python 3.12 را جداگانه نصب کنی:
+
+```bash
+uv python install 3.12
+uv run --no-project --python 3.12 python launch.py login
+```
+
+این دو دستور را پس از کلون و ورود به پوشهٔ پروژه اجرا کن. اگر Python 3.12 را با `uv` نصب می‌کنی، برای اجرای ربات هم از `uv run --no-project --python 3.12 python launch.py` استفاده کن. دستور `uv python find 3.12` مسیر مفسر را برای `ExecStart` در systemd نشان می‌دهد.
+
 ```bash
 git clone https://github.com/ramin346/instagram-mange.git
 cd instagram-mange
-python3 launch.py login
+python3.12 launch.py login
 ```
 
 نام کاربری، رمز و کد تأیید را در ترمینال SSH وارد کن. اگر اینستاگرام روی گوشی تأیید ورود خواست، در اپ رسمی تأیید کن. اگر درخواست ورود پس از تأیید بسته شد، دستور ورود را دوباره اجرا کن.
 
-پشتیبانی از روش ارسال کد به پاسخ اینستاگرام و کتابخانه بستگی دارد. ورود مستقیم با کد واتس‌اپ تضمین‌شده نیست. اگر حساب فقط اجازهٔ ورود رسمی می‌دهد، راه جایگزین این است که روی مرورگر خودت در instagram.com وارد حساب شوی و تأیید را همان‌جا انجام دهی. سپس `python3 launch.py login --session` را در SSH اجرا کن و مقدار کوکی `sessionid` متعلق به همان حساب را از مرورگر خودت در ورودی مخفی SSH وارد کن. اینستاگرام ممکن است نشست مرورگر را برای این کلاینت هم نپذیرد. کوکی مثل رمز حساب است و باید فقط در SSH سرور خودت وارد شود. نشست در `.runtime/instagram.json` ذخیره می‌شود. در صورت پایان اعتبار، سرویس را متوقف کن، دوباره وارد شو و سپس سرویس را راه بینداز.
+پشتیبانی از روش ارسال کد به پاسخ اینستاگرام و کتابخانه بستگی دارد. ورود مستقیم با کد واتس‌اپ تضمین‌شده نیست. اگر حساب فقط اجازهٔ ورود رسمی می‌دهد، راه جایگزین این است که روی مرورگر خودت در instagram.com وارد حساب شوی و تأیید را همان‌جا انجام دهی. سپس `python3.12 launch.py login --session` را در SSH اجرا کن و مقدار کوکی `sessionid` متعلق به همان حساب را از مرورگر خودت در ورودی مخفی SSH وارد کن. اینستاگرام ممکن است نشست مرورگر را برای این کلاینت هم نپذیرد. کوکی مثل رمز حساب است و باید فقط در SSH سرور خودت وارد شود. نشست در `.runtime/instagram.json` ذخیره می‌شود. در صورت پایان اعتبار، سرویس را متوقف کن، دوباره وارد شو و سپس سرویس را راه بینداز.
 
 توکن را از BotFather بگیر و شناسهٔ عددی حساب تلگرام خودت را در `TELEGRAM_OWNER_ID` وارد کن. ربات فقط در گفتگوی خصوصی با همان شناسه پاسخ می‌دهد.
 
@@ -24,7 +33,7 @@ echo
 export TELEGRAM_BOT_TOKEN
 read -rp 'Your numeric Telegram user ID: ' TELEGRAM_OWNER_ID
 export TELEGRAM_OWNER_ID
-python3 launch.py
+python3.12 launch.py
 ```
 
 برای اجرای دائمی با systemd، فایل `/etc/instagram-mange.env` را با دسترسی `0600` بساز و دو متغیر بالا را در آن به شکل `NAME=value` قرار بده. این نمونه را در `/etc/systemd/system/instagram-mange.service` قرار بده و نام کاربر و مسیر کلون را جایگزین کن.
@@ -38,7 +47,7 @@ Wants=network-online.target
 User=YOUR_LINUX_USER
 WorkingDirectory=/home/YOUR_LINUX_USER/instagram-mange
 EnvironmentFile=/etc/instagram-mange.env
-ExecStart=/usr/bin/python3 /home/YOUR_LINUX_USER/instagram-mange/launch.py
+ExecStart=/usr/bin/python3.12 /home/YOUR_LINUX_USER/instagram-mange/launch.py
 Restart=on-failure
 RestartSec=10
 UMask=0077

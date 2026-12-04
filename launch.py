@@ -148,6 +148,12 @@ def supervise(sha, release):
 
 
 def main():
+    if sys.version_info < (3, 12):
+        version = ".".join(map(str, sys.version_info[:3]))
+        raise SystemExit(
+            f"Python {version} is running. Use Python 3.12 or newer "
+            "(for example: python3.12 launch.py login)."
+        )
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
     os.environ.update(IG_STATE=str(STATE), IG_READY=str(READY), IG_OFFSET=str(OFFSET), TZ="UTC")
