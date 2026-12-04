@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from instagrapi import Client
-from instagrapi.exceptions import DirectThreadNotFound, TwoFactorRequired
+from instagrapi.exceptions import ClientNeedsUpgradeError, DirectThreadNotFound, TwoFactorRequired
 
 
 PERIODS = {6: "۶ ماه", 12: "۱ سال", 24: "۲ سال", 36: "۳ سال", 48: "۴ سال", 60: "۵ سال"}
@@ -139,6 +139,11 @@ def login(path):
         if not success:
             raise ValueError("Login failed")
         save_session(client, path, username)
+    except ClientNeedsUpgradeError:
+        raise SystemExit(
+            "Instagram rejected this client's version (needs_upgrade). "
+            "Sign in on instagram.com first, then see login --session in the README."
+        ) from None
     except Exception as error:
         raise SystemExit(f"Login failed ({type(error).__name__}). Check approval in the Instagram app.") from None
     print(f"Session saved for @{username}.")
@@ -237,6 +242,15 @@ class Bot:
                 self.login_attempt = (client, value)
             else:
                 self.telegram.send("اینستاگرام کد رو نپذیرفت. با /login دوباره شروع کن.")
+            return
+        except ClientNeedsUpgradeError:
+            self.telegram.send(
+                "اینستاگرام نسخهٔ کلاینت ربات رو برای این درخواست قبول نکرد (needs_upgrade). "
+                "خاموش کردن تأیید دومرحله‌ای این خطا رو رفع نمی‌کنه. "
+                "در instagram.com وارد حساب شو و برای استفاده از نشست مرورگر، "
+                "بخش login --session در راهنمای نصب رو ببین. "
+                "https://github.com/ramin346/instagram-mange#نصب-روی-vps"
+            )
             return
         except Exception as error:
             logging.warning("Instagram login failed (%s)", type(error).__name__)
