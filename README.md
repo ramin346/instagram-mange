@@ -2,7 +2,27 @@
 
 ربات تلگرام گفتگوهایی را پیدا می‌کند که آخرین پیامشان دست‌کم **۶ ماه، ۱، ۲، ۳، ۴ یا ۵ سال** پیش بوده است. می‌توانی ابتدا فهرست را مرور کنی یا حذف خودکار همهٔ موارد واجد شرایط را شروع کنی. نسخهٔ پیام برای طرف مقابل باقی می‌ماند.
 
-## نصب روی VPS
+## نصب تک‌دستوری روی سرور تازه
+
+این دستور را در یک ترمینال SSH با کاربر root روی Ubuntu یا Debian با systemd اجرا کن:
+
+```bash
+bash -c 'set -e; f=$(mktemp /tmp/instagram-mange.XXXXXXXX); trap "rm -f -- $f" EXIT; command -v curl >/dev/null || { apt-get update && apt-get install -y curl ca-certificates; }; curl -fsSL https://raw.githubusercontent.com/ramin346/instagram-mange/main/install.sh -o "$f"; bash "$f"'
+```
+
+نصب‌کننده توکن BotFather را مخفیانه و شناسهٔ عددی مالک را در ترمینال می‌پرسد. Python 3.12، کد برنامه و سرویس را راه می‌اندازد و قبل از اعلام موفقیت اتصال ربات به تلگرام را بررسی می‌کند. سرویس بعد از ری‌استارت سرور هم بالا می‌آید. بعد از نصب، در چت خصوصی ربات `/login` بفرست تا نشست اینستاگرامت روی همین سرور ذخیره شود. اگر همان توکن را منتقل می‌کنی، قبل از نصب نمونهٔ فعال روی سرور قبلی را متوقف کن تا دو نمونه هم‌زمان پیام‌های یک ربات را دریافت نکنند.
+
+برای دیدن وضعیت سرویس از `systemctl status instagram-mange` و برای دیدن گزارش از `journalctl -u instagram-mange -n 50 --no-pager` استفاده کن. تنظیمات تلگرام در `/etc/instagram-mange.env` ذخیره می‌شوند. اگر نصب را تکرار کنی، نصب‌کننده از تنظیمات قبلی استفاده می‌کند.
+
+اگر ورود مستقیم اینستاگرام پذیرفته نشد، پس از ورود در مرورگر خودت، می‌توانی همان روش `login --session` را روی این نصب اجرا کنی:
+
+```bash
+systemctl stop instagram-mange
+runuser -u instagram-mange -- env HOME=/var/lib/instagram-mange UV_PYTHON_INSTALL_DIR=/var/lib/instagram-mange/python /var/lib/instagram-mange/bin/uv run --no-project --python 3.12 python /var/lib/instagram-mange/app/launch.py login --session
+systemctl start instagram-mange
+```
+
+## نصب دستی روی VPS
 
 Python 3.12 یا بالاتر به همراه ماژول `venv`، گیت و دسترسی اینترنت به Instagram، Telegram، GitHub و PyPI لازم است. برنامه را با یک کاربر معمولی لینوکس اجرا کن.
 
