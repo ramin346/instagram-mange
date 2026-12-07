@@ -14,7 +14,15 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from instagrapi import Client
-from instagrapi.exceptions import ClientNeedsUpgradeError, DirectThreadNotFound, TwoFactorRequired
+from instagrapi.exceptions import (
+    ChallengeError,
+    ClientNeedsUpgradeError,
+    ClientThrottledError,
+    DirectThreadNotFound,
+    LoginRequired,
+    PleaseWaitFewMinutes,
+    TwoFactorRequired,
+)
 
 
 PERIODS = {6: "۶ ماه", 12: "۱ سال", 24: "۲ سال", 36: "۳ سال", 48: "۴ سال", 60: "۵ سال"}
@@ -358,14 +366,16 @@ class Bot:
         self.archive_plan = None
         self.nonce = ""
         self.menu_nonce = ""
+        status_button = [button("تست اتصال", "status")]
         if not self.session.is_file():
-            self.telegram.send("برای ورود به اینستاگرام /login رو بفرست.")
+            self.telegram.send("برای ورود به اینستاگرام /login رو بفرست.", [status_button])
             return
         self.menu_nonce = secrets.token_hex(8)
         self.telegram.send("دایرکت یا استوری‌های آرشیو رو انتخاب کن.", [
             [button("بررسی", f"mode:{self.menu_nonce}:review")],
             [button("بررسی و حذف درجا", f"mode:{self.menu_nonce}:instant")],
             [button("استوری‌های آرشیو", f"story:{self.menu_nonce}:menu")],
+            status_button,
         ])
 
     def show_periods(self, mode):
@@ -477,6 +487,35 @@ class Bot:
             raise RuntimeError("Instagram login required")
         return client
 
+    def connection_status(self):
+        if not self.session.is_file():
+            self.telegram.send("⚪ روی این سرور نشست اینستاگرام ذخیره نشده. اول وارد حساب شو.")
+            return
+        try:
+            client = self.instagram()
+        except (OSError, ValueError, RuntimeError) as error:
+            logging.warning("Instagram session could not be loaded (%s)", type(error).__name__)
+            self.telegram.send("⚠️ نشست روی این سرور هست، ولی ربات نتونست بخونتش. دوباره وارد حساب شو.")
+            return
+        try:
+            account = client.account_info()
+            if str(account.pk) != str(client.user_id) or not account.username:
+                raise ValueError("Instagram account identity mismatch")
+        except LoginRequired:
+            message = "🔴 اینستاگرام نشست ذخیره‌شده رو نپذیرفت. دوباره وارد حساب شو."
+        except ChallengeError:
+            message = "🟠 اینستاگرام برای این نشست تأیید می‌خواد. وضعیت ورود رو در اپ اینستاگرام بررسی کن."
+        except (ClientThrottledError, PleaseWaitFewMinutes):
+            message = "🟠 اینستاگرام فعلاً درخواست‌ها رو محدود کرده. کمی صبر کن و دوباره تست بزن."
+        except ClientNeedsUpgradeError:
+            message = "🟠 اینستاگرام نسخهٔ کلاینت ربات رو برای این درخواست قبول نکرد."
+        except Exception as error:
+            logging.warning("Instagram status check failed (%s)", type(error).__name__)
+            message = f"🟠 اتصال به اینستاگرام تأیید نشد ({type(error).__name__})."
+        else:
+            message = f"🟢 اتصال به اینستاگرام تأیید شد. پیج فعال: @{account.username}"
+        self.telegram.send(message)
+
     def preview(self):
         start = self.page * PAGE_SIZE
         rows = []
@@ -515,6 +554,9 @@ class Bot:
             return
         self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
         parts = query.get("data", "").split(":")
+        if parts == ["status"]:
+            self.connection_status()
+            return
         if len(parts) >= 3 and self.menu_nonce and parts[1] == self.menu_nonce:
             if len(parts) == 3 and parts[0] == "story":
                 action = parts[2]
@@ -590,7 +632,9 @@ class Bot:
 
         command = message.get("text", "").split("@", 1)[0].strip()
         reply_id = message.get("reply_to_message", {}).get("message_id")
-        if self.login_prompt_id and reply_id == self.login_prompt_id and command != "/cancel":
+        if command == "/status":
+            self.connection_status()
+        elif self.login_prompt_id and reply_id == self.login_prompt_id and command != "/cancel":
             self.receive_login(message)
         elif command == "/login":
             self.reset_login()
