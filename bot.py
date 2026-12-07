@@ -410,7 +410,35 @@ class Bot:
         self.telegram.send("دارم تاریخ انتشار استوری‌های آرشیو رو بررسی می‌کنم…")
         client = self.instagram()
         cutoff = cutoff_date(now_utc(), months)
-        stories = find_archived_stories(client, cutoff)
+        try:
+            stories = find_archived_stories(client, cutoff)
+        except Exception as error:
+            response = getattr(client, "last_response", None)
+            request = getattr(response, "request", None)
+            endpoint = getattr(request, "path_url", "").partition("?")[0].rstrip("/")
+            if endpoint.endswith("/archive/reel/day_shells_paginated"):
+                stage = "فهرست روزهای آرشیو"
+                log_stage = "archive days"
+            elif endpoint.endswith("/feed/reels_media_stream"):
+                stage = "جزئیات استوری‌های آرشیو"
+                log_stage = "archive stories"
+            else:
+                stage = "خواندن آرشیو"
+                log_stage = "archive"
+            details = [type(error).__name__]
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int):
+                details.append(f"HTTP {status}")
+            payload = getattr(client, "last_json", None)
+            code = getattr(error, "error_type", None)
+            if not code and isinstance(payload, dict):
+                code = payload.get("error_type")
+            if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", code):
+                details.append(code)
+            diagnostic = " | ".join(details)
+            logging.warning("Instagram %s failed (%s)", log_stage, diagnostic)
+            self.telegram.send(f"خواندن بخش «{stage}» ناموفق بود.\n{diagnostic}")
+            return
         if not stories:
             self.telegram.send("استوری آرشیوشده‌ای قدیمی‌تر از این بازه پیدا نشد.")
             return
