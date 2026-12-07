@@ -18,6 +18,7 @@ from instagrapi.exceptions import ClientNeedsUpgradeError, DirectThreadNotFound,
 
 
 PERIODS = {6: "۶ ماه", 12: "۱ سال", 24: "۲ سال", 36: "۳ سال", 48: "۴ سال", 60: "۵ سال"}
+STORY_PERIODS = (6, 12, 36, 60)
 PAGE_SIZE = 8
 UPDATE_EXIT = 75
 LOGIN_TIMEOUT = 300
@@ -114,6 +115,39 @@ def delete_selected(client, selected, cutoff, progress=None):
     return deleted, skipped, len(selected) - deleted - skipped, uncertain
 
 
+def find_archived_stories(client, cutoff):
+    owner = str(client.user_id)
+    matches = {}
+    for story in client.archive_stories():
+        pk = str(story.pk)
+        if (not pk.isascii() or not pk.isdecimal() or str(story.user.pk) != owner
+                or story.id != f"{pk}_{owner}" or not story.taken_at):
+            continue
+        posted = story.taken_at.astimezone(timezone.utc)
+        if posted < cutoff:
+            matches[story.id] = posted
+    return sorted(matches.items(), key=lambda entry: (entry[1], entry[0]))
+
+
+def delete_archived_stories(client, stories, progress):
+    deleted = 0
+    for index, (story_id, posted) in enumerate(stories, start=1):
+        progress.show(
+            f"در حال حذف استوری {index} از {len(stories)}\n"
+            f"تاریخ انتشار: {posted:%Y-%m-%d} UTC | حذف‌شده: {deleted}",
+            minimum_interval=5, wait=False,
+        )
+        try:
+            if not client.story_delete(story_id):
+                break
+        except Exception as error:
+            logging.warning("Archived story deletion stopped (%s)", type(error).__name__)
+            break
+        deleted += 1
+        time.sleep(1)
+    return deleted
+
+
 def save_session(client, path, username):
     account = client.account_info()
     if account.username.casefold() != username.casefold():
@@ -181,9 +215,9 @@ def button(text, data):
 
 
 class ProgressMessage:
-    def __init__(self, telegram):
+    def __init__(self, telegram, text="دارم صندوق دایرکت رو می‌خونم…"):
         self.telegram = telegram
-        self.message_id = telegram.send("دارم صندوق دایرکت رو می‌خونم…")["message_id"]
+        self.message_id = telegram.send(text)["message_id"]
         self.last_text = ""
         self.last_edit = None
 
@@ -235,6 +269,7 @@ class Bot:
         self.session = session
         self.nonce = ""
         self.menu_nonce = ""
+        self.archive_plan = None
         self.items = []
         self.selected = set()
         self.page = 0
@@ -320,15 +355,17 @@ class Bot:
         self.menu()
 
     def menu(self):
+        self.archive_plan = None
         self.nonce = ""
         self.menu_nonce = ""
         if not self.session.is_file():
             self.telegram.send("برای ورود به اینستاگرام /login رو بفرست.")
             return
         self.menu_nonce = secrets.token_hex(8)
-        self.telegram.send("روش بررسی صندوق دایرکت رو انتخاب کن.", [
+        self.telegram.send("دایرکت یا استوری‌های آرشیو رو انتخاب کن.", [
             [button("بررسی", f"mode:{self.menu_nonce}:review")],
             [button("بررسی و حذف درجا", f"mode:{self.menu_nonce}:instant")],
+            [button("استوری‌های آرشیو", f"story:{self.menu_nonce}:menu")],
         ])
 
     def show_periods(self, mode):
@@ -344,6 +381,53 @@ class Bot:
                 for months, label in PERIODS.items()]
         self.telegram.send(body, [keys[:3], keys[3:],
                                   [button("برگشت", f"mode:{self.menu_nonce}:back")]])
+
+    def story_menu(self):
+        self.nonce = ""
+        self.menu_nonce = ""
+        self.archive_plan = None
+        if self.login_prompt_id or not self.session.is_file():
+            self.telegram.send("برای استفاده از آرشیو، اول با /login وارد اینستاگرام شو.")
+            return
+        self.menu_nonce = secrets.token_hex(8)
+        keys = [button(PERIODS[months], f"story:{self.menu_nonce}:{months}")
+                for months in STORY_PERIODS]
+        self.telegram.send("استوری‌های آرشیو قدیمی‌تر از کدوم بازه رو بررسی کنم؟",
+                           [keys[:2], keys[2:], [button("برگشت", f"mode:{self.menu_nonce}:back")]])
+
+    def review_archive(self, months):
+        self.menu_nonce = ""
+        self.telegram.send("دارم تاریخ انتشار استوری‌های آرشیو رو بررسی می‌کنم…")
+        client = self.instagram()
+        cutoff = cutoff_date(now_utc(), months)
+        stories = find_archived_stories(client, cutoff)
+        if not stories:
+            self.telegram.send("استوری آرشیوشده‌ای قدیمی‌تر از این بازه پیدا نشد.")
+            return
+        self.archive_plan = (str(client.user_id), stories)
+        self.menu_nonce = secrets.token_hex(8)
+        self.telegram.send(
+            f"{len(stories)} استوری آرشیوشده با تاریخ انتشار قبل از {cutoff:%Y-%m-%d %H:%M} UTC پیدا شد.\n"
+            "اگر استوری در هایلایت هم باشه، حذف ممکنه روی هایلایت اثر بذاره.",
+            [[button("تأیید حذف استوری‌ها", f"story:{self.menu_nonce}:delete")],
+             [button("لغو", f"story:{self.menu_nonce}:cancel")]],
+        )
+
+    def confirm_archive_deletion(self):
+        account_id, stories = self.archive_plan
+        self.archive_plan = None
+        self.menu_nonce = ""
+        client = self.instagram()
+        if str(client.user_id) != account_id:
+            raise RuntimeError("Instagram account changed")
+        progress = ProgressMessage(self.telegram, "دارم استوری‌های آرشیو تأییدشده رو حذف می‌کنم…")
+        deleted = delete_archived_stories(client, stories, progress)
+        remaining = len(stories) - deleted
+        status = f"استوری آرشیو حذف‌شده: {deleted} | باقی‌مانده: {remaining}"
+        if remaining:
+            status += "\nنتیجهٔ آخرین درخواست مشخص نیست. قبل از تلاش دوباره آرشیو رو بررسی کن."
+        if not progress.show(status, minimum_interval=1, wait=True):
+            self.telegram.send(status)
 
     def finish_deletion(self, result, progress=None):
         deleted, skipped, remaining, uncertain = result
@@ -432,7 +516,19 @@ class Bot:
         self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
         parts = query.get("data", "").split(":")
         if len(parts) >= 3 and self.menu_nonce and parts[1] == self.menu_nonce:
-            if len(parts) == 3 and parts[0] == "mode":
+            if len(parts) == 3 and parts[0] == "story":
+                action = parts[2]
+                if action == "menu":
+                    self.story_menu()
+                elif action in map(str, STORY_PERIODS):
+                    self.review_archive(int(action))
+                elif action == "delete" and self.archive_plan:
+                    self.confirm_archive_deletion()
+                elif action == "cancel":
+                    self.archive_plan = None
+                    self.menu_nonce = ""
+                    self.telegram.send("حذف استوری‌ها لغو شد.")
+            elif len(parts) == 3 and parts[0] == "mode":
                 if parts[2] == "back":
                     self.menu()
                 elif parts[2] in ("review", "instant"):
@@ -500,6 +596,7 @@ class Bot:
             self.reset_login()
             self.nonce = ""
             self.menu_nonce = ""
+            self.archive_plan = None
             self.prompt_login(
                 "در پاسخ به همین پیام، نام کاربری اینستاگرام رو بفرست. "
                 "چت ربات رمزگذاری سرتاسری نداره. برای ورود در ترمینال به‌جای ربات، /cancel رو بفرست."
@@ -508,9 +605,12 @@ class Bot:
             self.reset_login()
             self.nonce = ""
             self.menu_nonce = ""
+            self.archive_plan = None
             self.telegram.send("لغو شد.")
         elif command in ("/start", "/scan"):
             self.menu()
+        elif command == "/stories":
+            self.story_menu()
         elif command == "/update":
             self.reset_login()
             self.telegram.send("دارم نسخهٔ شاخهٔ تنظیم‌شده در گیت‌هاب رو بررسی می‌کنم…")
