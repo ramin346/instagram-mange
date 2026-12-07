@@ -18,6 +18,7 @@ bash -c 'set -e; f=$(mktemp /tmp/instagram-mange.XXXXXXXX); trap "rm -f -- $f" E
 
 ```bash
 systemctl stop instagram-mange
+cd /var/lib/instagram-mange
 runuser -u instagram-mange -- env HOME=/var/lib/instagram-mange UV_PYTHON_INSTALL_DIR=/var/lib/instagram-mange/python /var/lib/instagram-mange/bin/uv run --no-project --python 3.12 python /var/lib/instagram-mange/app/launch.py login --session
 systemctl start instagram-mange
 ```

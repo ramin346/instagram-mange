@@ -45,9 +45,10 @@ if ! id "$service" >/dev/null 2>&1; then
 fi
 install -d -m 0700 -o "$service" -g "$service" "$data"
 
-as_service() {
+as_service() (
+    cd -- "$data" || return
     runuser -u "$service" -- env HOME="$data" UV_PYTHON_INSTALL_DIR="$data/python" "$@"
-}
+)
 
 if [[ ! -x "$data/bin/uv" ]]; then
     curl -fsSL https://astral.sh/uv/install.sh -o "$installer_files/uv.sh"
