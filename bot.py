@@ -22,7 +22,9 @@ from instagrapi.exceptions import (
     LoginRequired,
     PleaseWaitFewMinutes,
     TwoFactorRequired,
+    UnknownError,
 )
+from instagrapi.extractors import extract_story_v1
 
 
 PERIODS = {6: "۶ ماه", 12: "۱ سال", 24: "۲ سال", 36: "۳ سال", 48: "۴ سال", 60: "۵ سال"}
@@ -123,10 +125,41 @@ def delete_selected(client, selected, cutoff, progress=None):
     return deleted, skipped, len(selected) - deleted - skipped, uncertain
 
 
+def iter_archived_stories(client):
+    days = client.archive_story_days(include_memories=False)
+    day_ids = list(dict.fromkeys(day.id for day in days if day.id and day.media_count > 0))
+    batch_size = 10
+    start = 0
+    while start < len(day_ids):
+        batch = day_ids[start:start + batch_size]
+        data = client.with_default_data({
+            "reel_ids": batch,
+            "reason": "on_tap",
+            "source": "archive",
+            "batch_size": len(batch),
+        })
+        try:
+            result = client.private_request("feed/reels_media_stream/", data=data)
+        except UnknownError as error:
+            status = getattr(client.last_response, "status_code", None)
+            if type(error) is not UnknownError or status != 400 or len(batch) == 1:
+                raise
+            batch_size = 1
+            time.sleep(1)
+            continue
+
+        for reel in client._archive_story_reels(result):
+            for item in reel.get("items", []):
+                yield extract_story_v1(item)
+        start += len(batch)
+        if start < len(day_ids):
+            time.sleep(1)
+
+
 def find_archived_stories(client, cutoff):
     owner = str(client.user_id)
     matches = {}
-    for story in client.archive_stories():
+    for story in iter_archived_stories(client):
         pk = str(story.pk)
         if (not pk.isascii() or not pk.isdecimal() or str(story.user.pk) != owner
                 or story.id != f"{pk}_{owner}" or not story.taken_at):
